@@ -2,11 +2,14 @@ package monitor
 
 import (
 	"context"
+	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"log"
 	"net/http"
 	"net/url"
+	"strconv"
 	"strings"
 	"time"
 )
@@ -141,12 +144,42 @@ func (c *TelegramClient) Send(ctx context.Context, text string) error {
 
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
 		body, _ := io.ReadAll(io.LimitReader(resp.Body, 1024))
+		if resp.StatusCode == http.StatusTooManyRequests {
+			return &rateLimitError{retryAfter: parseRetryAfter(body, resp.Header.Get("Retry-After"))}
+		}
 		return fmt.Errorf("telegram api status %s: %s", resp.Status, strings.TrimSpace(string(body)))
 	}
 	return nil
 }
 
-func RunBatcher(ctx context.Context, alerts <-chan Alert, sender Sender, interval, sendTimeout time.Duration, maxBatch int, logger *log.Logger) {
+// rateLimitError 表示 TG 返回 429，需要等 retryAfter 后再发。
+type rateLimitError struct {
+	retryAfter time.Duration
+}
+
+func (e *rateLimitError) Error() string {
+	return fmt.Sprintf("telegram rate limited, retry after %s", e.retryAfter)
+}
+
+func parseRetryAfter(body []byte, header string) time.Duration {
+	var payload struct {
+		Parameters struct {
+			RetryAfter int `json:"retry_after"`
+		} `json:"parameters"`
+	}
+	if err := json.Unmarshal(body, &payload); err == nil && payload.Parameters.RetryAfter > 0 {
+		return time.Duration(payload.Parameters.RetryAfter) * time.Second
+	}
+	if n, err := strconv.Atoi(strings.TrimSpace(header)); err == nil && n > 0 {
+		return time.Duration(n) * time.Second
+	}
+	return 30 * time.Second
+}
+
+// 被 429 暂停期间最多积压的消息条数，超出的直接丢弃并计数，恢复后提示。
+const maxPendingMessages = 10
+
+func RunBatcher(ctx context.Context, alerts <-chan Alert, sender Sender, interval, sendTimeout, dedupWindow time.Duration, maxBatch int, logger *log.Logger) {
 	if interval <= 0 {
 		interval = 5 * time.Second
 	}
@@ -161,36 +194,73 @@ func RunBatcher(ctx context.Context, alerts <-chan Alert, sender Sender, interva
 	defer timer.Stop()
 
 	circuit := newSendCircuit(2, time.Minute)
-	var batch []Alert
-	flush := func() {
-		if len(batch) == 0 {
+	deduper := newAlertDeduper(dedupWindow)
+	var (
+		batch        []Alert
+		pending      []string // 已排版、等待发送的消息（429 暂停时积压在这里）
+		pausedUntil  time.Time
+		droppedMsgs  int
+		suppressLogs int
+	)
+
+	queueMessages := func(msgs []string) {
+		pending = append(pending, msgs...)
+		if over := len(pending) - maxPendingMessages; over > 0 {
+			pending = pending[over:]
+			droppedMsgs += over
+		}
+	}
+
+	flush := func(final bool) {
+		now := time.Now()
+		batch = append(batch, deduper.expire(now)...)
+		if final {
+			// 退出前把窗口里还没汇总的也带上
+			batch = append(batch, deduper.expire(now.Add(dedupWindow))...)
+		}
+		if len(batch) > 0 {
+			queueMessages(BuildMessages(batch, sender.MaxChars()))
+			batch = batch[:0]
+		}
+		if len(pending) == 0 {
 			return
 		}
-		now := time.Now()
+		if now.Before(pausedUntil) {
+			return
+		}
 		if circuit.isOpen(now) {
 			if circuit.shouldLogOpen(now) {
-				logger.Printf("telegram circuit open for %s; dropping %d queued message(s)", circuit.remaining(now).Truncate(time.Second), len(batch))
+				logger.Printf("telegram circuit open for %s; dropping %d queued message(s)", circuit.remaining(now).Truncate(time.Second), len(pending))
 				circuit.markOpenLogged()
 			}
-			batch = batch[:0]
+			pending = pending[:0]
 			return
 		}
-		messages := BuildMessages(batch, sender.MaxChars())
-		for _, msg := range messages {
+		if droppedMsgs > 0 {
+			pending = append([]string{fmt.Sprintf("[告警限流提示]\nTG 发送受限期间丢弃了 %d 条告警消息，请到服务器查看完整日志。", droppedMsgs)}, pending...)
+			droppedMsgs = 0
+		}
+		for len(pending) > 0 {
 			sendCtx, cancel := context.WithTimeout(context.Background(), sendTimeout)
-			err := sender.Send(sendCtx, msg)
+			err := sender.Send(sendCtx, pending[0])
 			cancel()
 			if err != nil {
+				var rl *rateLimitError
+				if errors.As(err, &rl) {
+					pausedUntil = time.Now().Add(rl.retryAfter)
+					logger.Printf("telegram rate limited; pausing %s with %d message(s) pending", rl.retryAfter, len(pending))
+					return
+				}
 				if circuit.recordFailure(time.Now()) {
 					logger.Printf("telegram circuit opened after %d consecutive failures; cooling down for %s", circuit.threshold, circuit.cooldown)
 				}
 				logger.Printf("telegram send failed: %v", err)
-				batch = batch[:0]
+				pending = pending[:0]
 				return
 			}
 			circuit.recordSuccess()
+			pending = pending[1:]
 		}
-		batch = batch[:0]
 	}
 
 	resetTimer := func() {
@@ -207,19 +277,26 @@ func RunBatcher(ctx context.Context, alerts <-chan Alert, sender Sender, interva
 		select {
 		case alert, ok := <-alerts:
 			if !ok {
-				flush()
+				flush(true)
 				return
+			}
+			if !deduper.admit(alert, time.Now()) {
+				suppressLogs++
+				if suppressLogs == 1 || suppressLogs%100 == 0 {
+					logger.Printf("duplicate alert suppressed (total %d)", suppressLogs)
+				}
+				continue
 			}
 			batch = append(batch, alert)
 			if len(batch) >= maxBatch {
-				flush()
+				flush(false)
 				resetTimer()
 			}
 		case <-timer.C:
-			flush()
+			flush(false)
 			timer.Reset(interval)
 		case <-ctx.Done():
-			flush()
+			flush(true)
 			return
 		}
 	}

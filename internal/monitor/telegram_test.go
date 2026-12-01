@@ -33,7 +33,7 @@ func TestRunBatcherOpensCircuitAndStopsRetrying(t *testing.T) {
 	sender := &failingSender{}
 	done := make(chan struct{})
 	go func() {
-		RunBatcher(context.Background(), alerts, sender, 10*time.Millisecond, time.Millisecond, 1, log.New(io.Discard, "", 0))
+		RunBatcher(context.Background(), alerts, sender, 10*time.Millisecond, time.Millisecond, 0, 1, log.New(io.Discard, "", 0))
 		close(done)
 	}()
 

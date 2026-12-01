@@ -77,7 +77,7 @@ func Run(args []string) error {
 	sendWG.Add(1)
 	go func() {
 		defer sendWG.Done()
-		RunBatcher(ctx, alerts, sender, cfg.SendDuration(), cfg.HTTPTimeoutDuration(), cfg.MaxBatchLines, logger)
+		RunBatcher(ctx, alerts, sender, cfg.SendDuration(), cfg.HTTPTimeoutDuration(), cfg.DedupDuration(), cfg.MaxBatchLines, logger)
 	}()
 
 	producerWG.Wait()

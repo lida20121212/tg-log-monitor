@@ -18,6 +18,7 @@ type Config struct {
 	Match           MatchConfig           `json:"match"`
 	PollInterval    string                `json:"poll_interval"`
 	SendInterval    string                `json:"send_interval"`
+	DedupWindow     string                `json:"dedup_window"`
 	MaxBatchLines   int                   `json:"max_batch_lines"`
 	StateFile       string                `json:"state_file"`
 	StartAtEnd      *bool                 `json:"start_at_end"`
@@ -218,6 +219,9 @@ func (c *Config) applyDefaults() {
 	if c.SendInterval == "" {
 		c.SendInterval = "5s"
 	}
+	if c.DedupWindow == "" {
+		c.DedupWindow = "10m"
+	}
 	if c.HTTPTimeout == "" {
 		c.HTTPTimeout = "5s"
 	}
@@ -366,6 +370,9 @@ func (c *Config) validate() error {
 	if _, err := time.ParseDuration(c.SendInterval); err != nil {
 		return fmt.Errorf("invalid send_interval %q: %w", c.SendInterval, err)
 	}
+	if _, err := time.ParseDuration(c.DedupWindow); err != nil {
+		return fmt.Errorf("invalid dedup_window %q: %w", c.DedupWindow, err)
+	}
 	if _, err := time.ParseDuration(c.HTTPTimeout); err != nil {
 		return fmt.Errorf("invalid http_timeout %q: %w", c.HTTPTimeout, err)
 	}
@@ -414,6 +421,12 @@ func (c *Config) PollDuration() time.Duration {
 
 func (c *Config) SendDuration() time.Duration {
 	d, _ := time.ParseDuration(c.SendInterval)
+	return d
+}
+
+// DedupDuration 同类错误去重窗口，"0" 表示关闭去重。
+func (c *Config) DedupDuration() time.Duration {
+	d, _ := time.ParseDuration(c.DedupWindow)
 	return d
 }
 

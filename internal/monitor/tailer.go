@@ -17,6 +17,10 @@ type Alert struct {
 	ObservedAt time.Time
 	Lines      []string
 	Resource   *ResourceAlert
+
+	// Suppressed > 0 表示这是一条重复告警汇总：窗口内同类错误被抑制的次数。
+	Suppressed     int
+	SuppressWindow time.Duration
 }
 
 type sourceWatcher struct {

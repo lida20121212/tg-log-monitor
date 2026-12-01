@@ -49,6 +49,9 @@ func FormatAlert(alert Alert) string {
 	if alert.Kind == AlertKindResource || alert.Resource != nil {
 		return FormatResourceAlert(alert.Resource)
 	}
+	if alert.Suppressed > 0 {
+		return formatSuppressedAlert(alert)
+	}
 
 	var b strings.Builder
 	b.WriteString("[错误日志告警]\n")
@@ -66,6 +69,23 @@ func FormatAlert(alert Alert) string {
 	b.WriteString("\n")
 	b.WriteString("读取位置: ")
 	b.WriteString(fmt.Sprintf("%d", alert.Offset))
+	b.WriteString("\n---\n")
+	b.WriteString(formatLogLines(alert.Lines))
+	return b.String()
+}
+
+func formatSuppressedAlert(alert Alert) string {
+	var b strings.Builder
+	b.WriteString("[重复错误汇总]\n")
+	b.WriteString("服务器: ")
+	b.WriteString(alert.SourceName)
+	b.WriteString("\n")
+	b.WriteString("日志文件: ")
+	b.WriteString(filepath.Base(alert.Path))
+	b.WriteString("\n")
+	b.WriteString(fmt.Sprintf("近 %s 内同类错误又出现 %d 次（已合并，未逐条推送）\n", alert.SuppressWindow, alert.Suppressed))
+	b.WriteString("最后一次: ")
+	b.WriteString(alert.ObservedAt.Format("2006-01-02 15:04:05"))
 	b.WriteString("\n---\n")
 	b.WriteString(formatLogLines(alert.Lines))
 	return b.String()
