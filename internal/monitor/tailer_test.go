@@ -227,3 +227,32 @@ func TestTailerDropsWhenAlertQueueFull(t *testing.T) {
 		t.Fatalf("expected 1 dropped alert, got %d", tailer.droppedAlerts)
 	}
 }
+
+func TestTailerOmitsMissingTransferGameErrorFromAlertContext(t *testing.T) {
+	matcher, err := NewMatcher(MatchConfig{ContextLinesAfter: 2})
+	if err != nil {
+		t.Fatal(err)
+	}
+	alerts := make(chan Alert, 2)
+	tailer := &sourceTailer{matcher: matcher, alerts: alerts}
+	const original = `{"level":"ERROR","msg":"database unavailable"}`
+	const missing = `{"level":"ERROR","msg":"merchant callback handling failed","error":"transfer game not found: provider=HUIDU game_code=missing game_name=missing"}`
+	const context = `{"level":"INFO","msg":"database reconnecting"}`
+	const subsequent = `{"level":"ERROR","msg":"another error"}`
+
+	tailer.processLine(original, 0)
+	tailer.processLine(missing, 1)
+	tailer.processLine(context, 2)
+	tailer.processLine(subsequent, 3)
+	tailer.flushPending()
+
+	if got := len(alerts); got != 2 {
+		t.Fatalf("queued alerts = %d, want 2", got)
+	}
+	if got, want := strings.Join((<-alerts).Lines, "\n"), original+"\n"+context; got != want {
+		t.Errorf("first alert lines = %q, want %q", got, want)
+	}
+	if got := strings.Join((<-alerts).Lines, "\n"); got != subsequent {
+		t.Errorf("second alert lines = %q, want %q", got, subsequent)
+	}
+}

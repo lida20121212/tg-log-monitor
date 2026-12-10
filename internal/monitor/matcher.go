@@ -54,7 +54,7 @@ func (m *Matcher) ContextLinesAfter() int {
 
 func (m *Matcher) Match(line string) bool {
 	line = strings.TrimSpace(stripANSI(line))
-	if line == "" {
+	if line == "" || isMissingTransferGameError(line) {
 		return false
 	}
 	for _, re := range m.exclude {
@@ -71,6 +71,29 @@ func (m *Matcher) Match(line string) bool {
 		}
 	}
 	return false
+}
+
+func isMissingTransferGameError(line string) bool {
+	const reason = "transfer game not found: provider="
+	if !strings.Contains(line, reason) {
+		return false
+	}
+	fieldsStart := strings.IndexByte(line, '{')
+	if fieldsStart < 0 {
+		return false
+	}
+	var fields struct {
+		Level string `json:"level"`
+		Error string `json:"error"`
+	}
+	if err := json.Unmarshal([]byte(line[fieldsStart:]), &fields); err != nil || !strings.HasPrefix(fields.Error, reason) {
+		return false
+	}
+	// Zap 的控制台日志把级别放在时间戳后，JSON 日志则在 level 字段。
+	if prefix := strings.Fields(stripANSI(line[:fieldsStart])); len(prefix) >= 2 {
+		return strings.EqualFold(prefix[1], "ERROR")
+	}
+	return strings.EqualFold(fields.Level, "ERROR")
 }
 
 func jsonLogLevel(line string) (string, bool) {

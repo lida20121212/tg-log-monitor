@@ -302,3 +302,52 @@ func TestDefaultConfigKeepsContextDeadlineExceeded(t *testing.T) {
 		t.Fatal("expected context deadline exceeded error to still be sent")
 	}
 }
+
+func TestMatcherExcludesMissingTransferGameErrors(t *testing.T) {
+	cfg := Config{}
+	cfg.applyDefaults()
+	m, err := NewMatcher(cfg.Match)
+	if err != nil {
+		t.Fatal(err)
+	}
+	tests := []struct {
+		name  string
+		line  string
+		match bool
+	}{
+		{
+			name: "console transfer error",
+			line: "2026-12-10T08:14:51.282+0530\t\x1b[31mERROR\x1b[0m\tservice/merchant_service.go:190\tmerchant transfer inout apply failed\t{\"provider\":\"HUIDU\",\"error\":\"transfer game not found: provider=HUIDU game_code=missing game_name=missing\"}",
+		},
+		{
+			name: "console callback error",
+			line: `2026-12-10T08:14:51.282+0530 ERROR service/merchant_service.go:100 merchant callback handling failed {"response":{"code":1,"msg":"transfer game not found: provider=HUIDU game_code=missing game_name=missing"},"error":"transfer game not found: provider=HUIDU game_code=missing game_name=missing"}`,
+		},
+		{
+			name: "JSON error from another provider",
+			line: `{"level":"ERROR","msg":"merchant transfer inout apply failed","error":"transfer game not found: provider=OMG game_code=missing game_name=missing"}`,
+		},
+		{
+			name:  "callback has a different error",
+			line:  `{"level":"ERROR","msg":"merchant callback handling failed","error":"database unavailable"}`,
+			match: true,
+		},
+		{
+			name:  "error excerpt in a nested field",
+			line:  `{"level":"ERROR","msg":"failed to parse request","response":{"error":"transfer game not found: provider=HUIDU game_code=missing game_name=missing"},"error":"invalid response"}`,
+			match: true,
+		},
+		{
+			name:  "fatal log stays alertable",
+			line:  `{"level":"FATAL","msg":"startup failed","error":"transfer game not found: provider=HUIDU game_code=missing game_name=missing"}`,
+			match: true,
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			if got := m.Match(tt.line); got != tt.match {
+				t.Fatalf("Match() = %v, want %v", got, tt.match)
+			}
+		})
+	}
+}

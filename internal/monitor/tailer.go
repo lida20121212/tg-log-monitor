@@ -238,7 +238,9 @@ func (t *sourceTailer) processBytes(data []byte, chunkOffset int64) {
 
 func (t *sourceTailer) processLine(line string, lineOffset int64) {
 	if t.pendingAlert != nil {
-		t.pendingAlert.Lines = append(t.pendingAlert.Lines, line)
+		if !isMissingTransferGameError(line) {
+			t.pendingAlert.Lines = append(t.pendingAlert.Lines, line)
+		}
 		t.pendingLeft--
 		if t.pendingLeft <= 0 {
 			t.emitPending()
