@@ -220,7 +220,7 @@ func (c *Config) applyDefaults() {
 		c.SendInterval = "5s"
 	}
 	if c.DedupWindow == "" {
-		c.DedupWindow = "10m"
+		c.DedupWindow = "1m"
 	}
 	if c.HTTPTimeout == "" {
 		c.HTTPTimeout = "5s"

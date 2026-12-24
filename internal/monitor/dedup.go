@@ -6,26 +6,16 @@ import (
 	"time"
 )
 
-// alertDeduper 对同类错误日志做去重：
-// 第一条照常推送，之后同类只计数；首条窗口到期时若有被抑制的，发一条汇总。
-// 汇总发出后进入静默：同类日志只计数、不再推送，直到安静满一个窗口才放行，
-// 下一条重新按首条推送。这样持续刷屏的错误在恢复前最多 2 条（首条 + 汇总）。
+// alertDeduper 对同类错误日志做窗口内去重：
+// 窗口内只推第一条，其余同类直接丢弃；窗口从推送那条算起，到期后下一条再推。
+// 持续刷屏的错误每个窗口最多推 1 条。去重状态只放内存，重启清空。
 type alertDeduper struct {
 	window  time.Duration
-	entries map[string]*dedupEntry
-}
-
-type dedupEntry struct {
-	windowStart time.Time // 首条推送时间，汇总按它计时
-	quietSince  time.Time // 安静计时起点：最近一次出现，或汇总发出时（取较晚者）
-	suppressed  int       // 首条窗口内被抑制、待汇总的次数
-	silenced    int       // 汇总之后静默期间被吞掉的次数，只计数
-	summarized  bool
-	last        Alert
+	entries map[string]time.Time // 指纹 -> 该类最近一次推送时间
 }
 
 func newAlertDeduper(window time.Duration) *alertDeduper {
-	return &alertDeduper{window: window, entries: map[string]*dedupEntry{}}
+	return &alertDeduper{window: window, entries: map[string]time.Time{}}
 }
 
 // admit 返回 true 表示这条告警需要推送。
@@ -37,55 +27,23 @@ func (d *alertDeduper) admit(alert Alert, now time.Time) bool {
 	if key == "" {
 		return true
 	}
-	if e, ok := d.entries[key]; ok {
-		// 有待发的汇总时一律并进去：首条窗口刚到期但 expire 还没跑的那几秒，不能覆盖条目丢掉计数。
-		pending := !e.summarized && e.suppressed > 0
-		if pending || now.Sub(e.quietSince) < d.window {
-			if e.summarized {
-				e.silenced++
-			} else {
-				e.suppressed++
-			}
-			e.last = alert
-			e.quietSince = now
-			return false
-		}
+	if sentAt, ok := d.entries[key]; ok && now.Sub(sentAt) < d.window {
+		return false
 	}
-	d.entries[key] = &dedupEntry{windowStart: now, quietSince: now, last: alert}
+	d.entries[key] = now
 	return true
 }
 
-// expire 清理到期条目，返回需要推送的汇总告警。
-func (d *alertDeduper) expire(now time.Time) []Alert {
+// expire 清理已到期的条目，防止指纹表无限增长。
+func (d *alertDeduper) expire(now time.Time) {
 	if d == nil || d.window <= 0 {
-		return nil
+		return
 	}
-	var out []Alert
-	for key, e := range d.entries {
-		if e.summarized {
-			// 静默期：安静满一个窗口才删，之后同类日志重新按首条推送。
-			if now.Sub(e.quietSince) >= d.window {
-				delete(d.entries, key)
-			}
-			continue
-		}
-		if now.Sub(e.windowStart) < d.window {
-			continue
-		}
-		if e.suppressed == 0 {
+	for key, sentAt := range d.entries {
+		if now.Sub(sentAt) >= d.window {
 			delete(d.entries, key)
-			continue
 		}
-		summary := e.last
-		summary.Suppressed = e.suppressed
-		summary.SuppressWindow = d.window
-		out = append(out, summary)
-		e.summarized = true
-		e.suppressed = 0
-		// 静默从汇总发出时起算，避免汇总刚发就因首条窗口里早已安静而被放行
-		e.quietSince = now
 	}
-	return out
 }
 
 // alertFingerprint 把数字、长十六进制串抹平，让只有时间戳/ID/秒数不同的同类错误得到相同指纹。

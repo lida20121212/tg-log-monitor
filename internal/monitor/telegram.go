@@ -211,13 +211,9 @@ func RunBatcher(ctx context.Context, alerts <-chan Alert, sender Sender, interva
 		}
 	}
 
-	flush := func(final bool) {
+	flush := func() {
 		now := time.Now()
-		batch = append(batch, deduper.expire(now)...)
-		if final {
-			// 退出前把窗口里还没汇总的也带上
-			batch = append(batch, deduper.expire(now.Add(dedupWindow))...)
-		}
+		deduper.expire(now)
 		if len(batch) > 0 {
 			queueMessages(BuildMessages(batch, sender.MaxChars()))
 			batch = batch[:0]
@@ -277,7 +273,7 @@ func RunBatcher(ctx context.Context, alerts <-chan Alert, sender Sender, interva
 		select {
 		case alert, ok := <-alerts:
 			if !ok {
-				flush(true)
+				flush()
 				return
 			}
 			if !deduper.admit(alert, time.Now()) {
@@ -289,14 +285,14 @@ func RunBatcher(ctx context.Context, alerts <-chan Alert, sender Sender, interva
 			}
 			batch = append(batch, alert)
 			if len(batch) >= maxBatch {
-				flush(false)
+				flush()
 				resetTimer()
 			}
 		case <-timer.C:
-			flush(false)
+			flush()
 			timer.Reset(interval)
 		case <-ctx.Done():
-			flush(true)
+			flush()
 			return
 		}
 	}
