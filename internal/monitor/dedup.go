@@ -6,17 +6,21 @@ import (
 	"time"
 )
 
-// alertDeduper 对同类错误日志做窗口内去重：
-// 窗口内第一条照常推送，后续同类只计数；窗口到期时若有被抑制的，发一条汇总并开启新窗口。
-// 这样持续刷屏的错误每个窗口最多 2 条（首条 + 汇总），不会把 TG 群刷爆。
+// alertDeduper 对同类错误日志做去重：
+// 第一条照常推送，之后同类只计数；首条窗口到期时若有被抑制的，发一条汇总。
+// 汇总发出后进入静默：同类日志只计数、不再推送，直到安静满一个窗口才放行，
+// 下一条重新按首条推送。这样持续刷屏的错误在恢复前最多 2 条（首条 + 汇总）。
 type alertDeduper struct {
 	window  time.Duration
 	entries map[string]*dedupEntry
 }
 
 type dedupEntry struct {
-	windowStart time.Time
-	suppressed  int
+	windowStart time.Time // 首条推送时间，汇总按它计时
+	quietSince  time.Time // 安静计时起点：最近一次出现，或汇总发出时（取较晚者）
+	suppressed  int       // 首条窗口内被抑制、待汇总的次数
+	silenced    int       // 汇总之后静默期间被吞掉的次数，只计数
+	summarized  bool
 	last        Alert
 }
 
@@ -33,22 +37,38 @@ func (d *alertDeduper) admit(alert Alert, now time.Time) bool {
 	if key == "" {
 		return true
 	}
-	if e, ok := d.entries[key]; ok && now.Sub(e.windowStart) < d.window {
-		e.suppressed++
-		e.last = alert
-		return false
+	if e, ok := d.entries[key]; ok {
+		// 有待发的汇总时一律并进去：首条窗口刚到期但 expire 还没跑的那几秒，不能覆盖条目丢掉计数。
+		pending := !e.summarized && e.suppressed > 0
+		if pending || now.Sub(e.quietSince) < d.window {
+			if e.summarized {
+				e.silenced++
+			} else {
+				e.suppressed++
+			}
+			e.last = alert
+			e.quietSince = now
+			return false
+		}
 	}
-	d.entries[key] = &dedupEntry{windowStart: now, last: alert}
+	d.entries[key] = &dedupEntry{windowStart: now, quietSince: now, last: alert}
 	return true
 }
 
-// expire 清理到期窗口，返回需要推送的汇总告警。
+// expire 清理到期条目，返回需要推送的汇总告警。
 func (d *alertDeduper) expire(now time.Time) []Alert {
 	if d == nil || d.window <= 0 {
 		return nil
 	}
 	var out []Alert
 	for key, e := range d.entries {
+		if e.summarized {
+			// 静默期：安静满一个窗口才删，之后同类日志重新按首条推送。
+			if now.Sub(e.quietSince) >= d.window {
+				delete(d.entries, key)
+			}
+			continue
+		}
 		if now.Sub(e.windowStart) < d.window {
 			continue
 		}
@@ -60,9 +80,10 @@ func (d *alertDeduper) expire(now time.Time) []Alert {
 		summary.Suppressed = e.suppressed
 		summary.SuppressWindow = d.window
 		out = append(out, summary)
-		// 仍在刷的错误保留条目、开新窗口，下一条继续被抑制；安静一个窗口后才会被删掉。
-		e.windowStart = now
+		e.summarized = true
 		e.suppressed = 0
+		// 静默从汇总发出时起算，避免汇总刚发就因首条窗口里早已安静而被放行
+		e.quietSince = now
 	}
 	return out
 }
