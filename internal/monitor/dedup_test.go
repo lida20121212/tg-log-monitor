@@ -67,6 +67,63 @@ func TestDeduperExpireCleansEntries(t *testing.T) {
 	}
 }
 
+func TestAlertFingerprintIgnoresRequestParams(t *testing.T) {
+	mk := func(line string) Alert {
+		return Alert{SourceName: "server-3", Path: "/www/apiserver/logs/2026-12-25/server-err.log", Lines: []string{line}}
+	}
+	// zap console（tab 分隔），参数里的 ops/nickname/gameCode 每次都不同
+	console := func(ts, ops, nick, code string) Alert {
+		return mk(ts + "\tERROR\tutil/http_client.go:230\tjson http response status not ok\t" +
+			`{"request_url":"https://api.jilijiligame.com/login/merchant","status":502,"request_body":{"gameCode":"` + code +
+			`","nickname":"` + nick + `","ops":"` + ops + `"}}`)
+	}
+	a := console("2026-12-25T12:24:22.723+0530", "XiQfD-VdFtt0mHOl", "user_52219565", "859")
+	b := console("2026-12-25T12:24:22.883+0530", "feyi1L1ySf8xzysY", "user_61704009", "new_v2_807")
+	if alertFingerprint(a) != alertFingerprint(b) {
+		t.Fatalf("console lines should share a fingerprint:\n%s\n%s", alertFingerprint(a), alertFingerprint(b))
+	}
+	// JSON 行
+	j1 := mk(`{"level":"error","time":"2026-12-25T12:24:22.723+0530","caller":"gameprovider/logging.go:19","msg":"game provider launch failed","ops":"XiQfD-VdFtt0mHOl"}`)
+	j2 := mk(`{"level":"error","time":"2026-12-25T12:24:23.262+0530","caller":"gameprovider/logging.go:19","msg":"game provider launch failed","ops":"Fydo0oLyPqJTF_aZ"}`)
+	if alertFingerprint(j1) != alertFingerprint(j2) {
+		t.Fatal("json lines should share a fingerprint")
+	}
+	// 空格分隔、消息后直接跟 JSON
+	h1 := mk(`2026-12-25T12:24:22.724+0530 ERROR games/game_handler.go:71 StartGame provider launch error: {"uid": 52219565, "game_inner_name": "t2_fortune_garuda_500_jackpot"}`)
+	h2 := mk(`2026-12-25T12:24:25.304+0530 ERROR games/game_handler.go:71 StartGame provider launch error: {"uid": 61703823, "game_inner_name": "new_v2_807_slot"}`)
+	if alertFingerprint(h1) != alertFingerprint(h2) {
+		t.Fatal("handler lines should share a fingerprint")
+	}
+	// 不同调用位置仍然算不同类
+	if alertFingerprint(a) == alertFingerprint(j1) || alertFingerprint(j1) == alertFingerprint(h1) {
+		t.Fatal("different callers should not share a fingerprint")
+	}
+}
+
+func TestDeduperPerFileQuota(t *testing.T) {
+	d := newAlertDeduper(time.Minute)
+	t0 := time.Unix(1000, 0)
+	mk := func(path string, i int) Alert {
+		return Alert{SourceName: "s", Path: path, Lines: []string{"2026-12-25T12:00:00.000+0530\tERROR\tpkg/f.go:" + string(rune('a'+i)) + "1\tboom"}}
+	}
+	passed := 0
+	for i := 0; i < 8; i++ {
+		if d.admit(mk("a.log", i), t0.Add(time.Duration(i)*time.Second)) {
+			passed++
+		}
+	}
+	if passed != maxAlertsPerFilePerWindow {
+		t.Fatalf("expected %d alerts from one file, got %d", maxAlertsPerFilePerWindow, passed)
+	}
+	if !d.admit(mk("b.log", 0), t0.Add(10*time.Second)) {
+		t.Fatal("another file has its own quota")
+	}
+	// 被额度挡掉的错误没记指纹，额度恢复后能推出来
+	if !d.admit(mk("a.log", 7), t0.Add(time.Minute)) {
+		t.Fatal("alert dropped by quota should pass once the quota resets")
+	}
+}
+
 type rateLimitedSender struct {
 	mu    sync.Mutex
 	calls int
